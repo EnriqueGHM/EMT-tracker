@@ -1,182 +1,168 @@
+# src/main.py
 import customtkinter as ctk
-import requests
-import json
 import threading
-import os
 from datetime import datetime
-
-# --- CONFIGURACIÓN GLOBAL ---
-CONFIG_FILE = "config.json"
-LOGIN_URL = "https://openapi.emtmadrid.es/v1/mobilitylabs/user/login/"
-ARRIVES_URL_TEMPLATE = "https://openapi.emtmadrid.es/v2/transport/busemtmad/stops/{stop_id}/arrives/"
-
-
-def load_credentials():
-    """Carga email y contraseña desde config.json de forma segura."""
-    if not os.path.exists(CONFIG_FILE):
-        return None, None, "⚠️ No se encontró config.json"
-    try:
-        with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
-            config = json.load(f)
-            # .strip() elimina espacios accidentales al copiar/pegar
-            return config.get("email", "").strip(), config.get("password", "").strip(), None
-    except Exception as e:
-        return None, None, f"❌ Error leyendo config: {e}"
+from api_client import EMTClient
+from favorites_manager import FavoritesManager
 
 
 class EMTApp(ctk.CTk):
-    """Aplicación principal para consultar llegadas de EMT Madrid en tiempo real."""
+    """Interfaz gráfica principal. Solo maneja UI y eventos."""
 
     def __init__(self):
         super().__init__()
         self.title("EMT Madrid Live Tracker")
-        self.geometry("600x500")
-        self.token = None  # Almacena el token de sesión tras autenticarse
+        self.geometry("650x550")
 
-        # Configuración visual del tema
+        # Inicializar módulos externos
+        self.client = EMTClient()
+        self.fav_manager = FavoritesManager()
+        self.current_stop_data = None
+
         ctk.set_appearance_mode("System")
         ctk.set_default_color_theme("blue")
 
-        # --- Construcción de la Interfaz Gráfica ---
+        # --- UI Layout ---
         self.frame_top = ctk.CTkFrame(self)
         self.frame_top.pack(pady=10, padx=10, fill="x")
 
         ctk.CTkLabel(self.frame_top, text="🚌 EMT Madrid Live Tracker", font=("Arial", 16, "bold")).pack(pady=5)
 
-        self.entry_stop = ctk.CTkEntry(self.frame_top, placeholder_text="ID Parada (ej. 72, 1000)")
-        self.entry_stop.pack(pady=5, padx=10, fill="x")
+        self.frame_search = ctk.CTkFrame(self.frame_top, fg_color="transparent")
+        self.frame_search.pack(pady=5, padx=10, fill="x")
 
-        self.btn_check = ctk.CTkButton(self.frame_top, text="Consultar Llegadas", command=self.start_fetch)
-        self.btn_check.pack(pady=5, padx=10)
+        self.entry_stop = ctk.CTkEntry(self.frame_search, placeholder_text="ID Parada (ej. 72, 1000)")
+        self.entry_stop.pack(side="left", expand=True, fill="x", padx=(0, 5))
+
+        self.btn_check = ctk.CTkButton(self.frame_search, text="Consultar", width=100, command=self.start_fetch)
+        self.btn_check.pack(side="left")
+
+        self.btn_favorite = ctk.CTkButton(
+            self.frame_search, text="⭐ Guardar", width=90,
+            fg_color="gold", hover_color="orange", text_color="black",
+            command=self.save_current_as_favorite, state="disabled"
+        )
+        self.btn_favorite.pack(side="left", padx=(5, 0))
 
         self.label_status = ctk.CTkLabel(self.frame_top, text="Estado: Iniciando...", text_color="gray")
         self.label_status.pack(pady=2)
 
-        self.text_results = ctk.CTkTextbox(self, height=350)
+        self.text_results = ctk.CTkTextbox(self, height=300)
         self.text_results.pack(pady=10, padx=10, fill="both", expand=True)
 
-        # Iniciar autenticación automáticamente al abrir la app
+        # Sección Favoritos
+        self.frame_favs = ctk.CTkFrame(self)
+        self.frame_favs.pack(pady=(0, 10), padx=10, fill="x")
+        ctk.CTkLabel(self.frame_favs, text="📌 Paradas Favoritas:", font=("Arial", 12, "bold")).pack(anchor="w", padx=10,
+                                                                                                    pady=(5, 0))
+
+        self.fav_buttons_frame = ctk.CTkScrollableFrame(self.frame_favs, height=80, orientation="horizontal")
+        self.fav_buttons_frame.pack(fill="x", padx=10, pady=5)
+
+        self.refresh_favorites_ui()
         self.after(100, self.authenticate)
 
+    def refresh_favorites_ui(self):
+        """Regenera botones de favoritos desde FavoritesManager."""
+        for widget in self.fav_buttons_frame.winfo_children():
+            widget.destroy()
+
+        favorites = self.fav_manager.get_all()
+        if not favorites:
+            ctk.CTkLabel(self.fav_buttons_frame, text="No hay favoritos.", text_color="gray").pack(pady=20)
+            return
+
+        for fav in favorites:
+            btn = ctk.CTkButton(
+                self.fav_buttons_frame,
+                text=f"{fav['id']} - {fav['name']}",
+                width=140, height=30,
+                command=lambda sid=fav['id']: self.set_and_fetch(sid)
+            )
+            btn.pack(side="left", padx=5, pady=5)
+
+    def set_and_fetch(self, stop_id):
+        self.entry_stop.delete(0, "end")
+        self.entry_stop.insert(0, stop_id)
+        self.start_fetch()
+
+    def save_current_as_favorite(self):
+        if not self.current_stop_data: return
+        d = self.current_stop_data
+        success, msg = self.fav_manager.add_favorite(d["id"], d["name"], d.get("coords"))
+        if success:
+            self.refresh_favorites_ui()
+        self.label_status.configure(text=msg, text_color="green" if success else "red")
+
     def authenticate(self):
-        """Obtiene un token válido de la API usando las credenciales del config."""
-        email, password, error_msg = load_credentials()
-        if error_msg:
-            self.label_status.configure(text=error_msg, text_color="red")
-            return
-
-        if not email or not password:
-            self.label_status.configure(text="⚠️ Credenciales vacías", text_color="red")
-            return
-
-        self.label_status.configure(text="🔑 Autenticando...", text_color="orange")
-
-        try:
-            headers = {"email": email, "password": password}
-            response = requests.get(LOGIN_URL, headers=headers, timeout=10)
-            data = response.json()
-
-            code = data.get("code")
-            # La API devuelve 00 (nuevo), 01 (extendido) o 02 (cacheado) como éxito
-            if code in ["00", "01", "02"]:
-                if data.get("data") and len(data["data"]) > 0:
-                    new_token = data["data"][0].get("accessToken")
-                    if new_token:
-                        self.token = new_token
-                        msg = "✅ Conectado a EMT API"
-                        if code == "01": msg = "✅ Sesión Extendida"
-                        if code == "02": msg = "✅ Token Cacheado"
-                        self.label_status.configure(text=msg, text_color="green")
-                        return
-
-            desc = data.get('description', 'Error desconocido')
-            self.label_status.configure(text=f"❌ Login fallido: {desc}", text_color="red")
-
-        except Exception as e:
-            self.label_status.configure(text=f"❌ Error de red: {e}", text_color="red")
+        token, msg, success = self.client.authenticate()
+        self.label_status.configure(text=msg, text_color="green" if success else "red")
 
     def start_fetch(self):
-        """Valida entrada y lanza la consulta en segundo plano para no congelar la UI."""
         stop_id = self.entry_stop.get().strip()
         if not stop_id:
             self.text_results.insert("end", "⚠️ Introduce un ID válido.\n")
             return
-
-        if not self.token:
-            self.text_results.insert("end", "⚠️ No hay token válido. Revisa tus credenciales.\n")
+        if not self.client.token:
+            self.text_results.insert("end", "⚠️ Esperando autenticación...\n")
             return
 
         self.btn_check.configure(state="disabled")
+        self.btn_favorite.configure(state="disabled")
         self.label_status.configure(text="🔄 Buscando...", text_color="orange")
         self.text_results.delete("1.0", "end")
 
-        # Usamos threading para mantener la interfaz responsive durante la petición HTTP
         thread = threading.Thread(target=self.fetch_arrivals, args=(stop_id,))
         thread.daemon = True
         thread.start()
 
     def fetch_arrivals(self, stop_id):
-        """Realiza la petición POST a la API de EMT para obtener llegadas en tiempo real."""
-        try:
-            url = ARRIVES_URL_TEMPLATE.format(stop_id=stop_id)
-            headers = {"accessToken": self.token, "Content-Type": "application/json"}
-
-            payload = {
-                "cultureInfo": "EN",
-                "Text_StopRequired_YN": "Y",
-                "Text_EstimationsRequired_YN": "Y",
-                "Text_IncidencesRequired_YN": "N",
-                "DateTime_Referenced_Incidencies_YYYYMMDD": ""
-            }
-
-            response = requests.post(url, headers=headers, json=payload, timeout=10)
-            data = response.json()
-
-            # Actualizamos la UI desde el hilo principal usando after()
+        data, error = self.client.fetch_arrivals(stop_id)
+        if error:
+            self.after(0, lambda: self.label_status.configure(text=error, text_color="red"))
+        else:
             self.after(0, self.update_ui, data, stop_id)
-
-        except Exception as e:
-            self.after(0, lambda: self.label_status.configure(text=f"❌ Error: {e}", text_color="red"))
-        finally:
-            self.after(0, lambda: self.btn_check.configure(state="normal"))
+        self.after(0, lambda: self.btn_check.configure(state="normal"))
 
     def update_ui(self, data, stop_id):
-        """Procesa la respuesta JSON y actualiza el cuadro de texto con los resultados."""
         self.text_results.delete("1.0", "end")
+        self.current_stop_data = None
 
-        # Manejo de errores técnicos devueltos por la API
         if data.get("code") != "00":
-            error_desc = data.get('description', 'Error desconocido')
-            error_code = data.get('code', '?')
-            self.text_results.insert("end", f"❌ Error Técnico (Code {error_code}):\n{error_desc}\n\n")
-            self.text_results.insert("end", "💡 Posibles causas:\n")
-            self.text_results.insert("end", "   - El ID de la parada no existe.\n")
-            self.text_results.insert("end", "   - No hay buses en tiempo real ahora.\n")
+            desc = data.get('description', 'Error desconocido')
+            code = data.get('code', '?')
+            self.text_results.insert("end", f"❌ Error Técnico (Code {code}):\n{desc}\n")
             self.label_status.configure(text="❌ Error en datos", text_color="red")
             return
 
-        # Extracción segura de datos anidados
         data_array = data.get("data", [])
         if not data_array:
-            self.text_results.insert("end", "ℹ️ La API no devolvió estructura de datos.\n")
+            self.text_results.insert("end", "ℹ️ Sin estructura de datos.\n")
             return
 
         first_item = data_array[0]
         arrivals = first_item.get("Arrive", [])
-        stop_info = first_item.get("StopInfo", [])
+        stop_info_list = first_item.get("StopInfo", [])
 
-        if stop_info:
-            name = stop_info[0].get("stopName", "Desconocida")
+        if stop_info_list:
+            info = stop_info_list[0]
+            name = info.get("stopName", "Desconocida")
+            geometry = info.get("geometry", {})
+            coords = geometry.get("coordinates", None)
+
+            self.current_stop_data = {"id": stop_id, "name": name, "coords": coords}
+            self.btn_favorite.configure(state="normal")
+
             self.text_results.insert("end", f"📍 Parada: {name} (ID: {stop_id})\n")
+            if coords:
+                self.text_results.insert("end", f"🗺️ Coords: {coords[0]:.6f}, {coords[1]:.6f}\n")
             self.text_results.insert("end", "-" * 40 + "\n")
 
         if not arrivals:
-            self.text_results.insert("end", "ℹ️ No hay estimaciones en tiempo real ahora mismo.\n")
-            self.text_results.insert("end", "💡 Puede ser hora valle, fin de semana o parada sin panel.\n")
+            self.text_results.insert("end", "ℹ️ No hay estimaciones en tiempo real.\n")
             self.label_status.configure(text="✅ Sin buses próximos", text_color="green")
             return
 
-        # Formato legible de cada autobús llegando
         for bus in arrivals:
             line = bus.get("line", "?")
             dest = bus.get("destination", "Desconocido")
