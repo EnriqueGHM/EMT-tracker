@@ -1,90 +1,261 @@
-# src/main.py
 import customtkinter as ctk
 import threading
 from datetime import datetime
-from api_client import EMTClient
+from api_client import EMTClient, CRTMOpenDataClient, CRTMNewsClient
 from favorites_manager import FavoritesManager
 
 
-class EMTApp(ctk.CTk):
-    """Interfaz gráfica principal. Solo maneja UI y eventos."""
-
+class TransportApp(ctk.CTk):
     def __init__(self):
         super().__init__()
-        self.title("EMT Madrid Live Tracker")
-        self.geometry("650x550")
+        self.title("Madrid Transport Live Tracker")
+        self.geometry("800x700")
 
-        # Inicializar módulos externos
-        self.client = EMTClient()
+        # Inicializar clientes
+        self.emt_client = EMTClient()
+        self.crtm_client = CRTMOpenDataClient()
+        self.news_client = CRTMNewsClient()
         self.fav_manager = FavoritesManager()
+
         self.current_stop_data = None
 
         ctk.set_appearance_mode("System")
         ctk.set_default_color_theme("blue")
 
-        # --- UI Layout ---
-        self.frame_top = ctk.CTkFrame(self)
-        self.frame_top.pack(pady=10, padx=10, fill="x")
+        # --- Interfaz de Pestañas ---
+        self.tab_view = ctk.CTkTabview(self)
+        self.tab_view.pack(pady=10, padx=10, fill="both", expand=True)
 
-        ctk.CTkLabel(self.frame_top, text="🚌 EMT Madrid Live Tracker", font=("Arial", 16, "bold")).pack(pady=5)
+        self.tab_emt = self.tab_view.add("🚌 EMT Live")
+        self.tab_crtm = self.tab_view.add("🌐 CRTM Open Data")
+        self.tab_news = self.tab_view.add("📰 Noticias")
 
-        self.frame_search = ctk.CTkFrame(self.frame_top, fg_color="transparent")
-        self.frame_search.pack(pady=5, padx=10, fill="x")
+        self.setup_emt_ui()
+        self.setup_crtm_ui()
+        self.setup_news_ui()
 
-        self.entry_stop = ctk.CTkEntry(self.frame_search, placeholder_text="ID Parada (ej. 72, 1000)")
-        self.entry_stop.pack(side="left", expand=True, fill="x", padx=(0, 5))
+        self.after(100, self.authenticate)
 
-        self.btn_check = ctk.CTkButton(self.frame_search, text="Consultar", width=100, command=self.start_fetch)
-        self.btn_check.pack(side="left")
+    # ==========================================
+    # CONFIGURACIÓN UI - PESTAÑA EMT
+    # ==========================================
+    def setup_emt_ui(self):
+        frame_top = ctk.CTkFrame(self.tab_emt)
+        frame_top.pack(pady=10, padx=10, fill="x")
 
-        self.btn_favorite = ctk.CTkButton(
-            self.frame_search, text="⭐ Guardar", width=90,
+        ctk.CTkLabel(frame_top, text="ID Parada EMT:", font=("Arial", 12, "bold")).pack(anchor="w", padx=5)
+
+        frame_search = ctk.CTkFrame(frame_top, fg_color="transparent")
+        frame_search.pack(pady=5, fill="x")
+
+        self.entry_emt = ctk.CTkEntry(frame_search, placeholder_text="ej. 72, 1000")
+        self.entry_emt.pack(side="left", expand=True, fill="x", padx=(0, 5))
+
+        self.btn_check_emt = ctk.CTkButton(frame_search, text="Consultar", width=100, command=self.start_fetch_emt)
+        self.btn_check_emt.pack(side="left")
+
+        self.btn_fav_emt = ctk.CTkButton(
+            frame_search, text="⭐ Guardar", width=90,
             fg_color="gold", hover_color="orange", text_color="black",
             command=self.save_current_as_favorite, state="disabled"
         )
-        self.btn_favorite.pack(side="left", padx=(5, 0))
+        self.btn_fav_emt.pack(side="left", padx=(5, 0))
 
-        self.label_status = ctk.CTkLabel(self.frame_top, text="Estado: Iniciando...", text_color="gray")
-        self.label_status.pack(pady=2)
+        self.btn_vehicles_emt = ctk.CTkButton(
+            frame_search, text="🚍 Ver Vehículos", width=110,
+            fg_color="#2b8cbe", hover_color="#1f6a94",
+            command=self.start_fetch_vehicles
+        )
+        self.btn_vehicles_emt.pack(side="left", padx=(5, 0))
 
-        self.text_results = ctk.CTkTextbox(self, height=300)
-        self.text_results.pack(pady=10, padx=10, fill="both", expand=True)
+        self.label_status_emt = ctk.CTkLabel(frame_top, text="Estado: Iniciando...", text_color="gray")
+        self.label_status_emt.pack(pady=2)
 
-        # Sección Favoritos
-        self.frame_favs = ctk.CTkFrame(self)
-        self.frame_favs.pack(pady=(0, 10), padx=10, fill="x")
-        ctk.CTkLabel(self.frame_favs, text="📌 Paradas Favoritas:", font=("Arial", 12, "bold")).pack(anchor="w", padx=10,
-                                                                                                    pady=(5, 0))
+        self.text_emt = ctk.CTkTextbox(self.tab_emt, height=250)
+        self.text_emt.pack(pady=5, padx=10, fill="both", expand=True)
 
-        self.fav_buttons_frame = ctk.CTkScrollableFrame(self.frame_favs, height=80, orientation="horizontal")
+        # SECCIÓN FAVORITOS RESTAURADA CON BORRADO
+        frame_favs = ctk.CTkFrame(self.tab_emt)
+        frame_favs.pack(pady=(0, 10), padx=10, fill="x")
+
+        ctk.CTkLabel(frame_favs, text="📌 Paradas Favoritas:", font=("Arial", 12, "bold")).pack(anchor="w", padx=10,
+                                                                                               pady=(5, 0))
+
+        self.fav_buttons_frame = ctk.CTkScrollableFrame(frame_favs, height=70, orientation="horizontal")
         self.fav_buttons_frame.pack(fill="x", padx=10, pady=5)
 
         self.refresh_favorites_ui()
-        self.after(100, self.authenticate)
+
+    # ==========================================
+    # CONFIGURACIÓN UI - PESTAÑA CRTM OPEN DATA
+    # ==========================================
+    def setup_crtm_ui(self):
+        frame_top = ctk.CTkFrame(self.tab_crtm)
+        frame_top.pack(pady=10, padx=10, fill="x")
+
+        ctk.CTkLabel(frame_top, text="Catálogo Oficial CRTM (Siempre actualizado)", font=("Arial", 12, "bold")).pack(
+            anchor="w", padx=5)
+        ctk.CTkLabel(frame_top, text="Busca datasets en tiempo real directamente de datos.crtm.es",
+                     font=("Arial", 10), text_color="gray").pack(anchor="w", padx=5)
+
+        frame_search = ctk.CTkFrame(frame_top, fg_color="transparent")
+        frame_search.pack(pady=5, fill="x")
+
+        self.entry_crtm_search = ctk.CTkEntry(frame_search, placeholder_text="Ej: Metro, Cercanías, Interurbano...")
+        self.entry_crtm_search.pack(side="left", expand=True, fill="x", padx=(0, 5))
+
+        self.btn_search_crtm = ctk.CTkButton(frame_search, text="Buscar", width=100, command=self.start_search_crtm)
+        self.btn_search_crtm.pack(side="left")
+
+        self.label_status_crtm = ctk.CTkLabel(frame_top, text="Listo para buscar", text_color="gray")
+        self.label_status_crtm.pack(pady=2)
+
+        self.text_crtm_results = ctk.CTkTextbox(self.tab_crtm, height=350)
+        self.text_crtm_results.pack(pady=10, padx=10, fill="both", expand=True)
+
+    # ==========================================
+    # CONFIGURACIÓN UI - PESTAÑA NOTICIAS (CLARO)
+    # ==========================================
+    def setup_news_ui(self):
+        frame_top = ctk.CTkFrame(self.tab_news)
+        frame_top.pack(pady=10, padx=10, fill="x")
+
+        ctk.CTkLabel(frame_top, text="Noticias e Incidencias CRTM", font=("Arial", 12, "bold")).pack(anchor="w", padx=5)
+
+        self.news_filter = ctk.CTkSegmentedButton(
+            frame_top,
+            values=["Todas", "General", "EMT", "Metro", "Cercanías"],
+            command=self.filter_news
+        )
+        self.news_filter.pack(pady=10, padx=10)
+        self.news_filter.set("Todas")
+
+        self.label_status_news = ctk.CTkLabel(frame_top, text="Cargando noticias...", text_color="gray")
+        self.label_status_news.pack(pady=2)
+
+        self.news_scroll = ctk.CTkScrollableFrame(self.tab_news)
+        self.news_scroll.pack(fill="both", expand=True, padx=10, pady=5)
+
+        self.after(200, lambda: self.filter_news("Todas"))
+
+    # ==========================================
+    # LÓGICA EMT
+    # ==========================================
+    def authenticate(self):
+        token, msg, success = self.emt_client.authenticate()
+        self.label_status_emt.configure(text=msg, text_color="green" if success else "red")
+
+    def start_fetch_emt(self):
+        stop_id = self.entry_emt.get().strip()
+        if not stop_id:
+            self.text_emt.insert("end", "⚠️ Introduce un ID válido.\n")
+            return
+        if not self.emt_client.token:
+            self.text_emt.insert("end", "⚠️ Esperando autenticación...\n")
+            return
+
+        self._execute_fetch(stop_id, self.emt_client.fetch_arrivals, self.text_emt, self.label_status_emt,
+                            self.btn_check_emt, is_emt=True)
+
+    def start_fetch_vehicles(self):
+        line_id = self.entry_emt.get().strip()
+        if not line_id:
+            self.text_emt.insert("end", "⚠️ Introduce un ID de línea para ver vehículos.\n")
+            return
+        if not self.emt_client.token:
+            self.text_emt.insert("end", "⚠️ Esperando autenticación...\n")
+            return
+
+        self.btn_vehicles_emt.configure(state="disabled")
+        self.label_status_emt.configure(text="🔄 Buscando vehículos...", text_color="orange")
+        self.text_emt.delete("1.0", "end")
+
+        thread = threading.Thread(target=self.fetch_vehicles_thread, args=(line_id,))
+        thread.daemon = True
+        thread.start()
+
+    def fetch_vehicles_thread(self, line_id):
+        try:
+            vehicles, error = self.emt_client.fetch_vehicles(line_id)
+
+            if error:
+                self.after(0, lambda: self.label_status_emt.configure(text=error[:60], text_color="red"))
+                self.after(0, lambda: self.text_emt.insert("end", f"❌ {error}\n"))
+            else:
+                display = f"🚍 Vehículos activos en Línea {line_id}:\n"
+                display += "-" * 40 + "\n"
+
+                if vehicles:
+                    for v in vehicles:
+                        lat = v.get("latitude", "?")
+                        lon = v.get("longitude", "?")
+                        speed = v.get("speed", "?")
+                        bearing = v.get("bearing", "?")
+                        ts = v.get("timestamp", "")
+                        display += f"📍 Lat: {lat}, Lon: {lon}\n"
+                        display += f"   Velocidad: {speed} km/h | Dirección: {bearing}°\n"
+                        display += f"   Última actualización: {ts}\n\n"
+                    self.after(0,
+                               lambda: self.label_status_emt.configure(text=f"✅ {len(vehicles)} vehículos encontrados",
+                                                                       text_color="green"))
+                else:
+                    display += "ℹ️ No hay vehículos activos reportados en esta línea.\n"
+                    self.after(0, lambda: self.label_status_emt.configure(text="✅ Sin vehículos activos",
+                                                                          text_color="green"))
+
+                self.after(0, lambda: self.text_emt.insert("end", display))
+
+        except Exception as e:
+            self.after(0, lambda: self.text_emt.insert("end", f"💥 Error inesperado: {str(e)[:100]}\n"))
+            self.after(0, lambda: self.label_status_emt.configure(text="❌ Fallo crítico", text_color="red"))
+        finally:
+            self.after(0, lambda: self.btn_vehicles_emt.configure(state="normal"))
 
     def refresh_favorites_ui(self):
-        """Regenera botones de favoritos desde FavoritesManager."""
+        """Regenera botones de favoritos con opción de BORRAR."""
         for widget in self.fav_buttons_frame.winfo_children():
             widget.destroy()
-
         favorites = self.fav_manager.get_all()
         if not favorites:
-            ctk.CTkLabel(self.fav_buttons_frame, text="No hay favoritos.", text_color="gray").pack(pady=20)
+            ctk.CTkLabel(self.fav_buttons_frame, text="No hay favoritos guardados.", text_color="gray").pack(pady=20)
             return
 
         for fav in favorites:
+            # Contenedor horizontal para botón + borrar
+            item_frame = ctk.CTkFrame(self.fav_buttons_frame, fg_color="transparent")
+            item_frame.pack(side="left", padx=5, pady=5)
+
             btn = ctk.CTkButton(
-                self.fav_buttons_frame,
+                item_frame,
                 text=f"{fav['id']} - {fav['name']}",
                 width=140, height=30,
-                command=lambda sid=fav['id']: self.set_and_fetch(sid)
+                command=lambda sid=fav['id']: self.set_and_fetch_emt(sid)
             )
-            btn.pack(side="left", padx=5, pady=5)
+            btn.pack(side="left")
 
-    def set_and_fetch(self, stop_id):
-        self.entry_stop.delete(0, "end")
-        self.entry_stop.insert(0, stop_id)
-        self.start_fetch()
+            # Botón de borrar pequeño al lado
+            btn_del = ctk.CTkButton(
+                item_frame,
+                text="🗑️",
+                width=30, height=30,
+                fg_color="#d32f2f", hover_color="#b71c1c",
+                command=lambda fid=fav['id']: self.delete_favorite(fid)
+            )
+            btn_del.pack(side="left", padx=(2, 0))
+
+    def delete_favorite(self, stop_id):
+        """Elimina un favorito y refresca la UI."""
+        success = self.fav_manager.remove_favorite(stop_id)
+        if success:
+            self.refresh_favorites_ui()
+            self.label_status_emt.configure(text=f"🗑️ Parada {stop_id} eliminada", text_color="orange")
+        else:
+            self.label_status_emt.configure(text="❌ Error al eliminar", text_color="red")
+
+    def set_and_fetch_emt(self, stop_id):
+        self.entry_emt.delete(0, "end")
+        self.entry_emt.insert(0, stop_id)
+        self.start_fetch_emt()
 
     def save_current_as_favorite(self):
         if not self.current_stop_data: return
@@ -92,94 +263,186 @@ class EMTApp(ctk.CTk):
         success, msg = self.fav_manager.add_favorite(d["id"], d["name"], d.get("coords"))
         if success:
             self.refresh_favorites_ui()
-        self.label_status.configure(text=msg, text_color="green" if success else "red")
+        self.label_status_emt.configure(text=msg, text_color="green" if success else "red")
 
-    def authenticate(self):
-        token, msg, success = self.client.authenticate()
-        self.label_status.configure(text=msg, text_color="green" if success else "red")
-
-    def start_fetch(self):
-        stop_id = self.entry_stop.get().strip()
-        if not stop_id:
-            self.text_results.insert("end", "⚠️ Introduce un ID válido.\n")
-            return
-        if not self.client.token:
-            self.text_results.insert("end", "⚠️ Esperando autenticación...\n")
+    # ==========================================
+    # LÓGICA CRTM OPEN DATA
+    # ==========================================
+    def start_search_crtm(self):
+        query = self.entry_crtm_search.get().strip()
+        if not query:
+            self.text_crtm_results.insert("end", "⚠️ Introduce un término de búsqueda.\n")
             return
 
-        self.btn_check.configure(state="disabled")
-        self.btn_favorite.configure(state="disabled")
-        self.label_status.configure(text="🔄 Buscando...", text_color="orange")
-        self.text_results.delete("1.0", "end")
+        self.btn_search_crtm.configure(state="disabled")
+        self.label_status_crtm.configure(text="🔄 Consultando catálogo oficial...", text_color="orange")
+        self.text_crtm_results.delete("1.0", "end")
 
-        thread = threading.Thread(target=self.fetch_arrivals, args=(stop_id,))
+        thread = threading.Thread(target=self.search_crtm_thread, args=(query,))
         thread.daemon = True
         thread.start()
 
-    def fetch_arrivals(self, stop_id):
-        data, error = self.client.fetch_arrivals(stop_id)
-        if error:
-            self.after(0, lambda: self.label_status.configure(text=error, text_color="red"))
-        else:
-            self.after(0, self.update_ui, data, stop_id)
-        self.after(0, lambda: self.btn_check.configure(state="normal"))
+    def search_crtm_thread(self, query):
+        try:
+            results, error = self.crtm_client.search_datasets(query)
 
-    def update_ui(self, data, stop_id):
-        self.text_results.delete("1.0", "end")
+            if error:
+                self.after(0, lambda: self.label_status_crtm.configure(text="❌ Error", text_color="red"))
+                self.after(0, lambda: self.text_crtm_results.insert("end", f"❌ {error}\n"))
+            else:
+                display_text = f"🔍 Resultados VIVOS para '{query}':\n"
+                display_text += "-" * 40 + "\n"
+
+                if isinstance(results, list) and len(results) > 0:
+                    for i, ds in enumerate(results, 1):
+                        display_text += f"{i}. 📦 {ds['title']}\n"
+                        display_text += f"   ID: {ds['id']}\n"
+                        display_text += f"   Actualizado: {ds['modified']}\n"
+                        display_text += f"   {ds['notes']}\n\n"
+
+                    display_text += "💡 Selecciona un dataset para extraer paradas/horarios en vivo.\n"
+                    self.after(0, lambda: self.label_status_crtm.configure(text=f"✅ {len(results)} encontrados",
+                                                                           text_color="green"))
+                else:
+                    display_text += "ℹ️ No se encontraron datasets coincidentes en la fuente oficial.\n"
+                    self.after(0,
+                               lambda: self.label_status_crtm.configure(text="⚠️ Sin resultados", text_color="orange"))
+
+                self.after(0, lambda: self.text_crtm_results.insert("end", display_text))
+
+        except Exception as e:
+            self.after(0, lambda: self.text_crtm_results.insert("end", f"💥 Error inesperado: {str(e)[:100]}\n"))
+            self.after(0, lambda: self.label_status_crtm.configure(text="❌ Fallo crítico", text_color="red"))
+        finally:
+            self.after(0, lambda: self.btn_search_crtm.configure(state="normal"))
+
+    # ==========================================
+    # LÓGICA NOTICIAS (DISEÑO CLARO)
+    # ==========================================
+    def filter_news(self, category):
+        self.label_status_news.configure(text="🔄 Cargando noticias...", text_color="orange")
+        for widget in self.news_scroll.winfo_children():
+            widget.destroy()
+
+        thread = threading.Thread(target=self.fetch_news_thread, args=(category,))
+        thread.daemon = True
+        thread.start()
+
+    def fetch_news_thread(self, category):
+        try:
+            news_list, error = self.news_client.fetch_news(category)
+
+            if error:
+                self.after(0, lambda: self.label_status_news.configure(text="❌ Error", text_color="red"))
+                return
+
+            if not news_list:
+                self.after(0, lambda: self.label_status_news.configure(text="ℹ️ Sin noticias", text_color="gray"))
+                ctk.CTkLabel(self.news_scroll, text="No hay noticias disponibles para esta categoría.").pack(pady=20)
+                return
+
+            for item in news_list:
+                # CAMBIO: fg_color="gray80" para fondo claro y texto negro por defecto
+                frame_item = ctk.CTkFrame(self.news_scroll, fg_color="gray80")
+                frame_item.pack(fill="x", pady=5, padx=5)
+
+                cat_icon = {"EMT": "🚌", "Metro": "🚇", "Cercanías": "🚆", "General": "📢"}.get(item["category"], "📰")
+
+                ctk.CTkLabel(frame_item, text=f"{cat_icon} {item['title']}", font=("Arial", 12, "bold"),
+                             anchor="w").pack(fill="x", padx=10, pady=(5, 0))
+                ctk.CTkLabel(frame_item, text=f"📅 {item['date']} | 🏷️ {item['category']}", font=("Arial", 10),
+                             text_color="gray40", anchor="w").pack(fill="x", padx=10)
+                ctk.CTkLabel(frame_item, text=item['summary'], font=("Arial", 11), wraplength=600, justify="left",
+                             anchor="w").pack(fill="x", padx=10, pady=5)
+
+            self.after(0, lambda: self.label_status_news.configure(text=f"✅ {len(news_list)} noticias cargadas",
+                                                                   text_color="green"))
+
+        except Exception as e:
+            self.after(0, lambda: self.label_status_news.configure(text="❌ Fallo crítico", text_color="red"))
+
+    # ==========================================
+    # MOTOR UNIFICADO DE FETCH
+    # ==========================================
+    def _execute_fetch(self, stop_id, fetch_func, text_widget, status_label, btn_widget, is_emt=False, mode_name=None):
+        btn_widget.configure(state="disabled")
+        status_label.configure(text="🔄 Buscando...", text_color="orange")
+        text_widget.delete("1.0", "end")
+
+        thread = threading.Thread(target=self._fetch_thread,
+                                  args=(stop_id, fetch_func, text_widget, status_label, btn_widget, is_emt, mode_name))
+        thread.daemon = True
+        thread.start()
+
+    def _fetch_thread(self, stop_id, fetch_func, text_widget, status_label, btn_widget, is_emt, mode_name):
+        try:
+            data, error = fetch_func(stop_id)
+            if error:
+                clean_error = str(error).replace("NewConnectionError", "Error de conexión")[:80]
+                self.after(0, lambda: status_label.configure(text=clean_error, text_color="red"))
+                self.after(0, lambda: text_widget.insert("end", f"❌ {error}\n"))
+            else:
+                self.after(0, self._update_results, data, stop_id, text_widget, status_label, is_emt, mode_name)
+        except Exception as e:
+            safe_msg = str(e)[:100]
+            self.after(0, lambda: text_widget.insert("end", f"💥 Error inesperado: {safe_msg}\n"))
+            self.after(0, lambda: status_label.configure(text="❌ Fallo crítico", text_color="red"))
+        finally:
+            self.after(0, lambda: btn_widget.configure(state="normal"))
+
+    def _update_results(self, data, stop_id, text_widget, status_label, is_emt, mode_name):
+        text_widget.delete("1.0", "end")
         self.current_stop_data = None
 
-        if data.get("code") != "00":
-            desc = data.get('description', 'Error desconocido')
-            code = data.get('code', '?')
-            self.text_results.insert("end", f"❌ Error Técnico (Code {code}):\n{desc}\n")
-            self.label_status.configure(text="❌ Error en datos", text_color="red")
-            return
+        if is_emt:
+            if isinstance(data, dict) and data.get("code") != "00":
+                desc = data.get('description', 'Error desconocido')
+                code = data.get('code', '?')
+                text_widget.insert("end", f"❌ Error Técnico (Code {code}):\n{desc}\n")
+                status_label.configure(text="❌ Error en datos", text_color="red")
+                return
 
-        data_array = data.get("data", [])
-        if not data_array:
-            self.text_results.insert("end", "ℹ️ Sin estructura de datos.\n")
-            return
+            data_array = data.get("data", [])
+            if not data_array:
+                text_widget.insert("end", "ℹ️ Sin estructura de datos.\n")
+                return
 
-        first_item = data_array[0]
-        arrivals = first_item.get("Arrive", [])
-        stop_info_list = first_item.get("StopInfo", [])
+            first_item = data_array[0]
+            arrivals = first_item.get("Arrive", [])
+            stop_info_list = first_item.get("StopInfo", [])
 
-        if stop_info_list:
-            info = stop_info_list[0]
-            name = info.get("stopName", "Desconocida")
-            geometry = info.get("geometry", {})
-            coords = geometry.get("coordinates", None)
+            if stop_info_list:
+                info = stop_info_list[0]
+                name = info.get("stopName", "Desconocida")
+                geometry = info.get("geometry", {})
+                coords = geometry.get("coordinates", None)
+                self.current_stop_data = {"id": stop_id, "name": name, "coords": coords}
+                self.btn_fav_emt.configure(state="normal")
+                text_widget.insert("end", f"📍 Parada: {name} (ID: {stop_id})\n")
+                if coords:
+                    text_widget.insert("end", f"🗺️ Coords: {coords[0]:.6f}, {coords[1]:.6f}\n")
+                text_widget.insert("end", "-" * 40 + "\n")
 
-            self.current_stop_data = {"id": stop_id, "name": name, "coords": coords}
-            self.btn_favorite.configure(state="normal")
+            if not arrivals:
+                text_widget.insert("end", "ℹ️ No hay estimaciones en tiempo real.\n")
+                status_label.configure(text="✅ Sin buses próximos", text_color="green")
+                return
 
-            self.text_results.insert("end", f"📍 Parada: {name} (ID: {stop_id})\n")
-            if coords:
-                self.text_results.insert("end", f"🗺️ Coords: {coords[0]:.6f}, {coords[1]:.6f}\n")
-            self.text_results.insert("end", "-" * 40 + "\n")
+            for bus in arrivals:
+                line = bus.get("line", "?")
+                dest = bus.get("destination", "Desconocido")
+                sec = int(bus.get("estimateArrive", 999999))
+                if sec >= 999999:
+                    time_str = "> 45 min"
+                elif sec < 60:
+                    time_str = f"{sec} seg"
+                else:
+                    time_str = f"{sec // 60} min"
+                text_widget.insert("end", f"🚌 Línea {line:<4}| {dest:<20}| ⏱️ {time_str}\n")
 
-        if not arrivals:
-            self.text_results.insert("end", "ℹ️ No hay estimaciones en tiempo real.\n")
-            self.label_status.configure(text="✅ Sin buses próximos", text_color="green")
-            return
-
-        for bus in arrivals:
-            line = bus.get("line", "?")
-            dest = bus.get("destination", "Desconocido")
-            sec = int(bus.get("estimateArrive", 999999))
-
-            if sec >= 999999:
-                time_str = "> 45 min"
-            elif sec < 60:
-                time_str = f"{sec} seg"
-            else:
-                time_str = f"{sec // 60} min"
-
-            self.text_results.insert("end", f"🚌 Línea {line:<4} | {dest:<20} | ⏱️ {time_str}\n")
-
-        self.label_status.configure(text=f"✅ Actualizado: {datetime.now().strftime('%H:%M:%S')}", text_color="green")
+            status_label.configure(text=f"✅ Actualizado: {datetime.now().strftime('%H:%M:%S')}", text_color="green")
 
 
 if __name__ == "__main__":
-    app = EMTApp()
+    app = TransportApp()
     app.mainloop()
