@@ -4,13 +4,11 @@
     <option name="autoReloadType" value="SELECTIVE" />
   </component>
   <component name="ChangeListManager">
-    <list default="true" id="90e5b37c-bd79-4be6-abd6-46af05f0b6e0" name="Changes" comment="">
-      <change beforePath="$PROJECT_DIR$/.idea/misc.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/misc.xml" afterDir="false" />
+    <list default="true" id="90e5b37c-bd79-4be6-abd6-46af05f0b6e0" name="Changes" comment="Fourth commit, started development of CRTM widget integration and PAN data integration, to see which one works better.">
       <change beforePath="$PROJECT_DIR$/.idea/workspace.xml" beforeDir="false" afterPath="$PROJECT_DIR$/.idea/workspace.xml" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/api_client.py" beforeDir="false" afterPath="$PROJECT_DIR$/api_client.py" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/favorites_manager.py" beforeDir="false" afterPath="$PROJECT_DIR$/favorites_manager.py" afterDir="false" />
       <change beforePath="$PROJECT_DIR$/main.py" beforeDir="false" afterPath="$PROJECT_DIR$/main.py" afterDir="false" />
-      <change beforePath="$PROJECT_DIR$/requirements.txt" beforeDir="false" afterPath="$PROJECT_DIR$/requirements.txt" afterDir="false" />
     </list>
     <option name="SHOW_DIALOG" value="false" />
     <option name="HIGHLIGHT_CONFLICTS" value="true" />
@@ -48,7 +46,9 @@
     "RunOnceActivity.ShowReadmeOnStart": "true",
     "RunOnceActivity.TerminalTabsStorage.copyFrom.TerminalArrangementManager.252": "true",
     "RunOnceActivity.git.unshallow": "true",
-    "git-widget-placeholder": "feature/crtm-integration"
+    "SHARE_PROJECT_CONFIGURATION_FILES": "true",
+    "git-widget-placeholder": "feature/crtm-integration",
+    "settings.editor.selected.configurable": "vcs.Git"
   }
 }]]></component>
   <component name="SharedIndexes">
@@ -66,6 +66,15 @@
       <option name="presentableId" value="Default" />
       <updated>1798554819400</updated>
     </task>
+    <task id="LOCAL-00001" summary="Fourth commit, started development of CRTM widget integration and PAN data integration, to see which one works better.">
+      <option name="closed" value="true" />
+      <created>1798624718928</created>
+      <option name="number" value="00001" />
+      <option name="presentableId" value="LOCAL-00001" />
+      <option name="project" value="LOCAL" />
+      <updated>1798624718928</updated>
+    </task>
+    <option name="localTasksCounter" value="2" />
     <servers />
   </component>
   <component name="Vcs.Log.Tabs.Properties">
@@ -78,5 +87,9 @@
         </entry>
       </map>
     </option>
+  </component>
+  <component name="VcsManagerConfiguration">
+    <MESSAGE value="Fourth commit, started development of CRTM widget integration and PAN data integration, to see which one works better." />
+    <option name="LAST_COMMIT_MESSAGE" value="Fourth commit, started development of CRTM widget integration and PAN data integration, to see which one works better." />
   </component>
 </project>

@@ -1,10 +1,8 @@
 import requests
 import json
 import os
-import csv
-import webbrowser
-from io import StringIO
-from datetime import datetime
+import re
+from datetime import datetime, timedelta
 
 CONFIG_FILE = "config.json"
 
@@ -13,11 +11,8 @@ LOGIN_URL = "https://openapi.emtmadrid.es/v1/mobilitylabs/user/login/"
 ARRIVES_URL_TEMPLATE = "https://openapi.emtmadrid.es/v2/transport/busemtmad/stops/{stop_id}/arrives/"
 VEHICLES_URL_TEMPLATE = "https://openapi.emtmadrid.es/v2/transport/busemtmad/lines/{line_id}/vehicles/"
 
-# === CRTM WIDGETS API (Tiempos reales Metro/Cercanías/Interurbano) ===
+# === CRTM WIDGETS API ===
 CRTM_WIDGETS_BASE = "https://www.crtm.es/widgets/api/"
-
-# === PAN (Punto de Acceso Nacional) ===
-PAN_BASE_URL = "https://nap.transportes.gob.es/api/"
 
 
 class EMTClient:
@@ -85,7 +80,6 @@ class EMTClient:
             return None, f"❌ Error al consultar llegadas: {e}"
 
     def fetch_vehicles(self, line_id):
-        """Obtiene posición GPS en tiempo real de vehículos de una línea EMT."""
         if not self.token:
             return None, "⚠️ No hay token válido"
         try:
@@ -107,9 +101,9 @@ class EMTClient:
 
 class CRTMWidgetsClient:
     """
-    Cliente para la API pública del widget CRTM.
+    Cliente para la API pública del widget CRTM con marcado de buses fantasma.
     Fuente: https://www.crtm.es/widgets/api/
-    Devuelve tiempos reales para Metro, Cercanías, EMT, Interurbano y Metro Ligero.
+    Estrategia: NO borra entradas teóricas, las marca claramente.
     """
 
     BASE_URL = CRTM_WIDGETS_BASE
@@ -119,7 +113,6 @@ class CRTMWidgetsClient:
         "Referer": "https://www.crtm.es/widgets/"
     }
 
-    # Mapeo de modos de transporte
     MODES = {
         "Metro": "4",
         "Cercanías": "5",
@@ -129,18 +122,156 @@ class CRTMWidgetsClient:
         "Metro Ligero": "10"
     }
 
+    # Regex para extraer flag de codIssue (soporta mayúsculas y variantes)
+    _FLAG_PATTERN = re.compile(r'_\d{2}:\d{2}:\d{2}_\d_([a-zA-Z\.]+)__')
+
+    _REAL_FLAGS = {'r.', 'rnl', 'R.'}
+    _ESTIMATED_FLAGS = {'e.', 'u.', 'E.', 'U.'}
+    _THEORETICAL_FLAG = '-'
+
+    # Historial para Rule B (detección de congelación) - limitado a 5 min
+    _previous_arrivals = {}
+    _MAX_HISTORY_AGE = timedelta(minutes=5)
+
+    def __init__(self):
+        self._cleanup_old_history()
+
+    def _cleanup_old_history(self):
+        """Limpia entradas antiguas del historial para no acumular memoria."""
+        now = datetime.now()
+        to_delete = []
+        for stop_code, arrivals in self._previous_arrivals.items():
+            old_entries = {
+                cod_issue: data for cod_issue, data in arrivals.items()
+                if now - data['timestamp'] > self._MAX_HISTORY_AGE
+            }
+            for cod_issue in old_entries:
+                del arrivals[cod_issue]
+            if not arrivals:
+                to_delete.append(stop_code)
+        for stop_code in to_delete:
+            del self._previous_arrivals[stop_code]
+
     def build_stop_code(self, mode_name, stop_number):
-        """Construye el código CRTM: MODE_NUMBER (ej: '4_276')."""
         mode_code = self.MODES.get(mode_name)
         if not mode_code:
             return None, f"⚠️ Modo '{mode_name}' no reconocido."
         return f"{mode_code}_{stop_number}", None
 
+    @classmethod
+    def _extract_flag(cls, cod_issue: str) -> str:
+        """Extrae el flag de origen del codIssue."""
+        if not cod_issue or not isinstance(cod_issue, str):
+            return cls._THEORETICAL_FLAG
+        match = cls._FLAG_PATTERN.search(cod_issue)
+        if match:
+            return match.group(1)
+        return cls._THEORETICAL_FLAG
+
+    @classmethod
+    def _is_real_time(cls, flag: str) -> bool:
+        return flag in cls._REAL_FLAGS
+
+    @classmethod
+    def _is_estimated(cls, flag: str) -> bool:
+        return flag in cls._ESTIMATED_FLAGS
+
+    def _detect_frozen(self, stop_code: str, current_arrivals: list) -> set:
+        """
+        Rule B: Detecta entradas congeladas comparando con el poll anterior.
+        Devuelve set de codIssue congelados.
+        """
+        frozen_issues = set()
+        previous = self._previous_arrivals.get(stop_code, {})
+
+        for arr in current_arrivals:
+            cod_issue = arr.get('codIssue', '')
+            if not cod_issue:
+                continue
+            current_time = arr.get('time', '')
+            if cod_issue in previous:
+                prev_time = previous[cod_issue]['time']
+                if current_time == prev_time:
+                    frozen_issues.add(cod_issue)
+
+        # Actualizar historial
+        now = datetime.now()
+        self._previous_arrivals[stop_code] = {
+            arr.get('codIssue', ''): {
+                'time': arr.get('time', ''),
+                'timestamp': now
+            }
+            for arr in current_arrivals if arr.get('codIssue')
+        }
+
+        return frozen_issues
+
+    def _mark_ghost_buses(self, stop_code: str, arrivals: list, actual_date_str: str) -> list:
+        """
+        Marca entradas fantasma SIN borrarlas.
+        Rule A: si coexisten real y teórica en misma línea+dirección, marca la teórica.
+        Rule B: marca congeladas. Rule C: marca stale (tiempo negativo).
+        """
+        if not actual_date_str:
+            return arrivals
+
+        try:
+            actual_date = datetime.fromisoformat(actual_date_str)
+        except (ValueError, TypeError):
+            return arrivals
+
+        # Rule B: detectar congelados
+        frozen_issues = self._detect_frozen(stop_code, arrivals)
+
+        # Paso 1: calcular minutos y flags básicos
+        for arr in arrivals:
+            time_str = arr.get('time', '')
+            try:
+                arrival_time = datetime.fromisoformat(time_str)
+                minutes_remaining = (arrival_time - actual_date).total_seconds() / 60
+            except (ValueError, TypeError):
+                minutes_remaining = 999999
+
+            cod_issue = arr.get('codIssue', '')
+            flag = self._extract_flag(cod_issue)
+            is_frozen = cod_issue in frozen_issues
+            is_stale = minutes_remaining < -2
+
+            arr['_minutes_remaining'] = minutes_remaining
+            arr['_flag'] = flag
+            arr['_is_frozen'] = is_frozen
+            arr['_is_stale'] = is_stale
+            arr['_is_ghost'] = False  # se determina en el paso 2
+
+        # Paso 2: agrupar por línea+dirección (Rule A)
+        # FIX: 'codLine' es un campo aplanado del dict, no está dentro de 'line'
+        groups = {}
+        for arr in arrivals:
+            key = (arr.get('codLine', ''), arr.get('direction', 0))
+            groups.setdefault(key, []).append(arr)
+
+        for key, group in groups.items():
+            has_real = any(self._is_real_time(a['_flag']) for a in group)
+            if has_real:
+                for arr in group:
+                    if arr['_flag'] == self._THEORETICAL_FLAG:
+                        arr['_is_ghost'] = True
+
+        # Ordenar: reales -> estimados -> teóricas puras -> fantasmas
+        def sort_key(a):
+            if self._is_real_time(a['_flag']):
+                return (0, a.get('_minutes_remaining', 999999))
+            elif self._is_estimated(a['_flag']):
+                return (1, a.get('_minutes_remaining', 999999))
+            elif a.get('_is_ghost'):
+                return (3, a.get('_minutes_remaining', 999999))
+            else:
+                return (2, a.get('_minutes_remaining', 999999))
+
+        arrivals.sort(key=sort_key)
+        return arrivals
+
     def fetch_arrivals(self, mode_name, stop_number):
-        """
-        Obtiene llegadas en tiempo real para una parada CRTM.
-        Devuelve estructura compatible con la UI de EMT.
-        """
         stop_code, error = self.build_stop_code(mode_name, stop_number)
         if error:
             return None, error
@@ -155,13 +286,11 @@ class CRTMWidgetsClient:
             }
             response = requests.get(url, params=params, headers=self.HEADERS, timeout=15)
 
-            # La API devuelve text/html pero el contenido es JSON
             try:
                 data = response.json()
             except ValueError:
                 return None, f"❌ La API devolvió no-JSON. Código: {response.status_code}"
 
-            # Verificar error (HTTP 200 con body de error)
             if "error" in data:
                 return None, f"❌ Error CRTM: {data.get('message', data.get('error'))}"
 
@@ -169,7 +298,6 @@ class CRTMWidgetsClient:
             if not stop_times:
                 return None, f"ℹ️ Sin datos de llegadas para {stop_code}"
 
-            # Convertir a formato compatible con la UI EMT
             return self._normalize_response(stop_times, stop_code), None
 
         except requests.exceptions.ConnectionError:
@@ -178,10 +306,6 @@ class CRTMWidgetsClient:
             return None, f"❌ Error CRTM: {str(e)}"
 
     def search_stops(self, query):
-        """
-        Busca paradas por nombre/dirección/código postal.
-        Devuelve lista de paradas encontradas.
-        """
         try:
             url = f"{self.BASE_URL}GetStops.php"
             params = {"customSearch": query}
@@ -190,7 +314,7 @@ class CRTMWidgetsClient:
             try:
                 data = response.json()
             except ValueError:
-                return None, f"❌ Respuesta no-JSON del CRTM"
+                return None, "❌ Respuesta no-JSON del CRTM"
 
             if "error" in data:
                 return None, f"❌ Error búsqueda: {data.get('message', data.get('error'))}"
@@ -214,12 +338,11 @@ class CRTMWidgetsClient:
             return None, f"❌ Error buscando paradas: {str(e)}"
 
     def _normalize_response(self, stop_times, stop_code):
-        """
-        Convierte la respuesta CRTM al formato de la UI EMT.
-        """
+        """Convierte la respuesta CRTM al formato de la UI EMT, marcando fantasmas."""
         stop_info = stop_times.get("stop", {})
         times_raw = self._as_list(stop_times.get("times", {}).get("Time"))
         lines_status_raw = self._as_list(stop_times.get("linesStatus", {}).get("LineStatus"))
+        actual_date_str = stop_times.get("actualDate", "")
 
         # Mapear SAE status por línea
         sae_status = {}
@@ -228,31 +351,74 @@ class CRTMWidgetsClient:
                 line_code = ls.get("line", {}).get("codLine", "")
                 sae_status[line_code] = ls.get("SAEStatus", False)
 
-        # Construir lista de llegadas compatible con EMT
+        # Construir lista de llegadas con campos aplanados
         arrive_list = []
         for t in times_raw:
             if not isinstance(t, dict):
                 continue
             line_info = t.get("line", {})
-            arrival_time = t.get("time", "")
-
-            # Calcular segundos hasta la llegada
-            try:
-                arrival_dt = datetime.fromisoformat(arrival_time)
-                now = datetime.now(arrival_dt.tzinfo)
-                seconds = int((arrival_dt - now).total_seconds())
-                if seconds < 0:
-                    seconds = 0
-            except (ValueError, TypeError):
-                seconds = 999999
+            if not isinstance(line_info, dict):
+                line_info = {}
+            cod_line = line_info.get("codLine", "")
 
             arrive_list.append({
                 "line": line_info.get("shortDescription", "?"),
                 "destination": t.get("destination", "Desconocido"),
-                "estimateArrive": str(seconds),
-                "codLine": line_info.get("codLine", ""),
+                "time": t.get("time", ""),
+                "codLine": cod_line,
                 "codMode": line_info.get("codMode", ""),
-                "realtime": sae_status.get(line_info.get("codLine", ""), False)
+                "direction": t.get("direction", 0),
+                "codIssue": t.get("codIssue", ""),
+                "codVehicle": t.get("codVehicle", ""),
+                "realtime": sae_status.get(cod_line, False),
+                "sae_active": sae_status.get(cod_line, False)
+            })
+
+        # Aplicar marcado de buses fantasma (Rules A + B + C) - SIN BORRAR
+        arrive_list = self._mark_ghost_buses(stop_code, arrive_list, actual_date_str)
+
+        # Formatear para UI
+        ui_arrivals = []
+        for arr in arrive_list:
+            minutes = arr.get('_minutes_remaining', 999999)
+            flag = arr.get('_flag', '-')
+            is_frozen = arr.get('_is_frozen', False)
+            is_stale = arr.get('_is_stale', False)
+            is_ghost = arr.get('_is_ghost', False)
+
+            if is_stale:
+                icon = "⚠️"
+                label = "STALE"
+            elif is_frozen:
+                icon = "❄️"
+                label = "CONG"
+            elif is_ghost:
+                icon = "👻"
+                label = "TEÓRICO"
+            elif self._is_real_time(flag):
+                icon = "🛰️"
+                label = "REAL"
+            elif self._is_estimated(flag):
+                icon = "📡"
+                label = "EST"
+            else:
+                icon = "🕒"
+                label = "HOR"
+
+            ui_arrivals.append({
+                "line": arr["line"],
+                "destination": arr["destination"],
+                "estimateArrive": str(int(minutes * 60)) if minutes >= 0 else "0",
+                "codLine": arr["codLine"],
+                "codMode": arr["codMode"],
+                "realtime": arr["realtime"],
+                "flag": flag,
+                "icon": icon,
+                "label": label,
+                "minutes": minutes,
+                "is_frozen": is_frozen,
+                "is_stale": is_stale,
+                "is_ghost": is_ghost
             })
 
         return {
@@ -263,17 +429,14 @@ class CRTMWidgetsClient:
                     "codStop": stop_code,
                     "geometry": {"coordinates": None}
                 }],
-                "Arrive": arrive_list,
-                "actualDate": stop_times.get("actualDate", "")
+                "Arrive": ui_arrivals,
+                "actualDate": actual_date_str,
+                "sae_global": any(sae_status.values()) if sae_status else False
             }]
         }
 
     @staticmethod
     def _as_list(value):
-        """
-        Normaliza colecciones CRTM: {} -> [], dict -> [dict], list -> list.
-        La API serializa colecciones de 1 elemento como objeto, no como array.
-        """
         if value is None:
             return []
         if isinstance(value, list):
@@ -283,160 +446,9 @@ class CRTMWidgetsClient:
         return [value]
 
 
-class PANClient:
-    """
-    Cliente para el Punto de Acceso Nacional de Transportes (PAN).
-    Fuente: https://nap.transportes.gob.es/
-    Proporciona feeds GTFS estáticos y GTFS-RT (tiempo real) oficiales.
-    """
-
-    BASE_URL = PAN_BASE_URL
-    HEADERS = {
-        "User-Agent": "MadridTransportTracker/4.0",
-        "Accept": "application/json"
-    }
-
-    # IDs de conjuntos de datos para Madrid (necesitan verificación)
-    MADRID_FEEDS = {
-        "Metro Madrid": 1134,
-        "EMT Madrid": 1135,
-        "CRTM Interurbanos": 1628  # Necesita verificación
-    }
-
-    def __init__(self):
-        self.api_key = self._load_api_key()
-
-    def _load_api_key(self):
-        """Carga la API Key del PAN desde config.json."""
-        if not os.path.exists(CONFIG_FILE):
-            return None
-        try:
-            with open(CONFIG_FILE, 'r', encoding='utf-8') as f:
-                config = json.load(f)
-                return config.get("PAN-apikey", "")
-        except Exception:
-            return None
-
-    def set_api_key(self, api_key):
-        """Permite establecer la API Key dinámicamente."""
-        self.api_key = api_key
-
-    def _get_headers(self):
-        """Devuelve headers con API Key."""
-        headers = self.HEADERS.copy()
-        if self.api_key:
-            headers["ApiKey"] = self.api_key
-        return headers
-
-    def list_datasets(self, region="Madrid", limit=10):
-        """
-        Lista conjuntos de datos disponibles en el PAN.
-        """
-        if not self.api_key:
-            return None, "⚠️ No hay API Key del PAN configurada en config.json"
-
-        try:
-            url = f"{self.BASE_URL}ConjuntoDato/List"
-            params = {"region": region, "limit": limit}
-            response = requests.get(url, params=params, headers=self._get_headers(), timeout=15)
-
-            if response.status_code == 401:
-                return None, "❌ API Key inválida o no autorizada"
-            if response.status_code != 200:
-                return None, f"❌ Error HTTP {response.status_code} en PAN"
-
-            data = response.json()
-            return data, None
-
-        except requests.exceptions.ConnectionError:
-            return None, "❌ Sin conexión a nap.transportes.gob.es"
-        except Exception as e:
-            return None, f"❌ Error en PAN: {str(e)}"
-
-    def get_dataset_detail(self, dataset_id):
-        """
-        Obtiene detalles de un conjunto de datos específico.
-        """
-        if not self.api_key:
-            return None, "⚠️ No hay API Key del PAN configurada"
-
-        try:
-            url = f"{self.BASE_URL}ConjuntoDato/{dataset_id}"
-            response = requests.get(url, headers=self._get_headers(), timeout=15)
-
-            if response.status_code == 401:
-                return None, "❌ API Key inválida"
-            if response.status_code != 200:
-                return None, f"❌ Error HTTP {response.status_code}"
-
-            data = response.json()
-            return data, None
-
-        except Exception as e:
-            return None, f"❌ Error obteniendo dataset: {str(e)}"
-
-    def download_gtfs(self, dataset_id):
-        """
-        Descarga el fichero GTFS estático de un conjunto de datos.
-        Devuelve el contenido del archivo (normalmente un ZIP).
-        """
-        if not self.api_key:
-            return None, "⚠️ No hay API Key del PAN configurada"
-
-        try:
-            url = f"{self.BASE_URL}Fichero/download/{dataset_id}"
-            response = requests.get(url, headers=self._get_headers(), timeout=30)
-
-            if response.status_code == 401:
-                return None, "❌ API Key inválida"
-            if response.status_code != 200:
-                return None, f"❌ Error HTTP {response.status_code}"
-
-            # Verificar que sea un ZIP
-            content_type = response.headers.get('Content-Type', '')
-            if 'application/zip' not in content_type and 'application/octet-stream' not in content_type:
-                return None, f"❌ Respuesta no es un ZIP (Content-Type: {content_type})"
-
-            return response.content, None
-
-        except Exception as e:
-            return None, f"❌ Error descargando GTFS: {str(e)}"
-
-    def get_gtfs_rt_feeds(self, dataset_id):
-        """
-        Obtiene los feeds GTFS-RT disponibles para un conjunto de datos.
-        Devuelve URLs de VehiclePositions, TripUpdates y ServiceAlerts.
-        """
-        if not self.api_key:
-            return None, "⚠️ No hay API Key del PAN configurada"
-
-        try:
-            # Primero obtener detalles del dataset
-            detail, error = self.get_dataset_detail(dataset_id)
-            if error:
-                return None, error
-
-            # Buscar feeds GTFS-RT en la respuesta
-            feeds = {}
-            if isinstance(detail, dict):
-                # La estructura exacta depende de la respuesta del PAN
-                # Esto es un placeholder - necesita ajuste según la respuesta real
-                feeds = {
-                    "vehicle_positions": detail.get("gtfs_rt_vehicle_positions_url", ""),
-                    "trip_updates": detail.get("gtfs_rt_trip_updates_url", ""),
-                    "service_alerts": detail.get("gtfs_rt_service_alerts_url", "")
-                }
-
-            return feeds, None
-
-        except Exception as e:
-            return None, f"❌ Error obteniendo feeds RT: {str(e)}"
-
-
 class CRTMNewsClient:
     """Gestiona extracción y clasificación de noticias e incidencias del CRTM."""
 
-    # Enlaces verificados a las secciones oficiales actuales
     OFFICIAL_LINKS = {
         "General": "https://www.crtm.es/tu-transporte-publico.aspx",
         "EMT": "https://www.emtmadrid.es/Home/El-autobus/Estado-de-la-red.aspx",
@@ -455,9 +467,7 @@ class CRTMNewsClient:
     }
 
     def fetch_news(self, category="Todas"):
-        """Extrae noticias recientes y las clasifica por categoría."""
         try:
-            # DATOS SIMULADOS con enlaces CORREGIDOS y funcionales
             mock_news = [
                 {
                     "title": "Estado de la red de Metro en tiempo real",
@@ -488,13 +498,10 @@ class CRTMNewsClient:
                     "url": self.OFFICIAL_LINKS["Cercanías"]
                 }
             ]
-
             if category != "Todas":
                 filtered = [n for n in mock_news if n["category"] == category]
             else:
                 filtered = mock_news
-
             return filtered, None
-
         except Exception as e:
             return None, f"❌ Error extrayendo noticias: {str(e)}"
