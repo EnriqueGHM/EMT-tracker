@@ -1,2 +1,4 @@
 requests
 customtkinter
+gtfs-realtime-bindings
+protobuf

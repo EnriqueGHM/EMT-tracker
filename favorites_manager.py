@@ -48,3 +48,10 @@ class FavoritesManager:
     def get_all(self):
         """Devuelve la lista completa de favoritos."""
         return self.favorites
+    def remove_favorite(self, stop_id):
+        """Elimina una parada favorita por su ID. Devuelve True si se eliminó."""
+        initial_len = len(self.favorites)
+        self.favorites = [f for f in self.favorites if f.get("id") != stop_id]
+        if len(self.favorites) < initial_len:
+            return self.save()
+        return False
