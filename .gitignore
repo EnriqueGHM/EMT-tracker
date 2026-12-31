@@ -1,0 +1,50 @@
+# ==========================================
+# Credenciales y configuración local (NO subir)
+# ==========================================
+config.json
+**/config.json
+!config.example.json
+secrets.json
+*.pem
+*.key
+.env
+.env.*
+!.env.example
+
+# ==========================================
+# Datos de usuario y cachés en tiempo de ejecución
+# ==========================================
+favorites.json
+cache/
+*.log
+
+# Fuentes externas pesadas (GTFS, PDFs, zips de referencia)
+Fuentes/
+
+# ==========================================
+# Python: bytecode, entornos virtuales y tests
+# ==========================================
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.eggs/
+build/
+dist/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+env/
+
+# ==========================================
+# IDE y sistema operativo
+# ==========================================
+.idea/
+.vscode/
+Thumbs.db
+Desktop.ini
+.DS_Store

@@ -5,7 +5,7 @@ FAVORITES_FILE = "favorites.json"
 
 
 class FavoritesManager:
-    """Gestiona favoritos para múltiples fuentes (EMT, CRTM por modo)."""
+    """Gestiona favoritos para múltiples fuentes (EMT, CRTM por modo) con soporte de alias."""
 
     def __init__(self):
         self.data = self._load()
@@ -18,6 +18,10 @@ class FavoritesManager:
                 data = json.load(f)
                 if "emt" not in data:
                     data["emt"] = []
+                for mode in data:
+                    for fav in data[mode]:
+                        if "alias" not in fav:
+                            fav["alias"] = ""
                 return data
         except Exception:
             return {"emt": []}
@@ -34,17 +38,16 @@ class FavoritesManager:
     def get_all(self, mode="emt"):
         return self.data.get(mode, [])
 
-    def add(self, mode, stop_id, stop_name, coords=None):
+    def add(self, mode, stop_id, stop_name, coords=None, alias=None):
         if mode not in self.data:
             self.data[mode] = []
-
         for fav in self.data[mode]:
             if fav.get("id") == stop_id:
                 return False, "⚠️ Ya está en favoritos"
-
         self.data[mode].append({
             "id": stop_id,
             "name": stop_name,
+            "alias": alias or "",
             "coords": coords
         })
         if self._save():
@@ -58,4 +61,13 @@ class FavoritesManager:
         self.data[mode] = [f for f in self.data[mode] if f.get("id") != stop_id]
         if len(self.data[mode]) < initial_len:
             return self._save()
+        return False
+
+    def update_alias(self, mode, stop_id, new_alias):
+        if mode not in self.data:
+            return False
+        for fav in self.data[mode]:
+            if fav.get("id") == stop_id:
+                fav["alias"] = new_alias
+                return self._save()
         return False

@@ -2,9 +2,18 @@ import requests
 import json
 import os
 import re
+import csv
+import io
+import sqlite3
+import zipfile
 from datetime import datetime, timedelta
 
 CONFIG_FILE = "config.json"
+GTFS_CACHE_DIR = "cache/gtfs"
+GTFS_CACHE_META = os.path.join(GTFS_CACHE_DIR, "meta.json")
+GTFS_CACHE_ZIP = os.path.join(GTFS_CACHE_DIR, "gtfs.zip")
+GTFS_CACHE_DB = os.path.join(GTFS_CACHE_DIR, "gtfs.db")
+GTFS_CACHE_TTL_DAYS = 7
 
 # === EMT OFFICIAL ENDPOINTS ===
 LOGIN_URL = "https://openapi.emtmadrid.es/v1/mobilitylabs/user/login/"
@@ -13,6 +22,11 @@ VEHICLES_URL_TEMPLATE = "https://openapi.emtmadrid.es/v2/transport/busemtmad/lin
 
 # === CRTM WIDGETS API ===
 CRTM_WIDGETS_BASE = "https://www.crtm.es/widgets/api/"
+CRTM_LINE_WEB_BASE = "https://www.crtm.es/"
+
+# === CRTM GTFS (ArcGIS Online, descarga directa correcta) ===
+CRTM_GTFS_ITEM_ID = "885399f83408473c8d815e40c5e702b7"
+CRTM_GTFS_URL = f"https://www.arcgis.com/sharing/rest/content/items/{CRTM_GTFS_ITEM_ID}/data"
 
 
 class EMTClient:
@@ -122,22 +136,21 @@ class CRTMWidgetsClient:
         "Metro Ligero": "10"
     }
 
-    # Regex para extraer flag de codIssue (soporta mayúsculas y variantes)
     _FLAG_PATTERN = re.compile(r'_\d{2}:\d{2}:\d{2}_\d_([a-zA-Z\.]+)__')
+    _ISSUE_PATTERN = re.compile(r'_\d{2}:\d{2}:\d{2}_\d_([a-zA-Z\.]+)__(\d+)_')
 
     _REAL_FLAGS = {'r.', 'rnl', 'R.'}
     _ESTIMATED_FLAGS = {'e.', 'u.', 'E.', 'U.'}
     _THEORETICAL_FLAG = '-'
 
-    # Historial para Rule B (detección de congelación) - limitado a 5 min
     _previous_arrivals = {}
     _MAX_HISTORY_AGE = timedelta(minutes=5)
+    _MIN_POLL_INTERVAL_SECONDS = 30
 
     def __init__(self):
         self._cleanup_old_history()
 
     def _cleanup_old_history(self):
-        """Limpia entradas antiguas del historial para no acumular memoria."""
         now = datetime.now()
         to_delete = []
         for stop_code, arrivals in self._previous_arrivals.items():
@@ -158,43 +171,56 @@ class CRTMWidgetsClient:
             return None, f"⚠️ Modo '{mode_name}' no reconocido."
         return f"{mode_code}_{stop_number}", None
 
-    @classmethod
-    def _extract_flag(cls, cod_issue: str) -> str:
-        """Extrae el flag de origen del codIssue."""
-        if not cod_issue or not isinstance(cod_issue, str):
-            return cls._THEORETICAL_FLAG
-        match = cls._FLAG_PATTERN.search(cod_issue)
-        if match:
-            return match.group(1)
-        return cls._THEORETICAL_FLAG
+    @staticmethod
+    def line_schedule_url(cod_line):
+        if not cod_line:
+            return None
+        return f"{CRTM_LINE_WEB_BASE}{cod_line}/"
 
     @classmethod
-    def _is_real_time(cls, flag: str) -> bool:
+    def _parse_cod_issue(cls, cod_issue):
+        if not cod_issue or not isinstance(cod_issue, str):
+            return (cls._THEORETICAL_FLAG, "")
+        m = cls._ISSUE_PATTERN.search(cod_issue)
+        if m:
+            return (m.group(1), m.group(2))
+        m2 = cls._FLAG_PATTERN.search(cod_issue)
+        return (m2.group(1) if m2 else cls._THEORETICAL_FLAG, "")
+
+    @classmethod
+    def _is_real_time(cls, flag):
         return flag in cls._REAL_FLAGS
 
     @classmethod
-    def _is_estimated(cls, flag: str) -> bool:
+    def _is_estimated(cls, flag):
         return flag in cls._ESTIMATED_FLAGS
 
-    def _detect_frozen(self, stop_code: str, current_arrivals: list) -> set:
-        """
-        Rule B: Detecta entradas congeladas comparando con el poll anterior.
-        Devuelve set de codIssue congelados.
-        """
+    def _detect_frozen(self, stop_code, current_arrivals):
         frozen_issues = set()
         previous = self._previous_arrivals.get(stop_code, {})
+
+        if previous:
+            last_poll_time = max(entry['timestamp'] for entry in previous.values())
+            seconds_since_last = (datetime.now() - last_poll_time).total_seconds()
+            if seconds_since_last < self._MIN_POLL_INTERVAL_SECONDS:
+                now = datetime.now()
+                self._previous_arrivals[stop_code] = {
+                    arr.get('codIssue', ''): {
+                        'time': arr.get('time', ''),
+                        'timestamp': now
+                    }
+                    for arr in current_arrivals if arr.get('codIssue')
+                }
+                return frozen_issues
 
         for arr in current_arrivals:
             cod_issue = arr.get('codIssue', '')
             if not cod_issue:
                 continue
             current_time = arr.get('time', '')
-            if cod_issue in previous:
-                prev_time = previous[cod_issue]['time']
-                if current_time == prev_time:
-                    frozen_issues.add(cod_issue)
+            if cod_issue in previous and current_time == previous[cod_issue]['time']:
+                frozen_issues.add(cod_issue)
 
-        # Actualizar historial
         now = datetime.now()
         self._previous_arrivals[stop_code] = {
             arr.get('codIssue', ''): {
@@ -203,27 +229,18 @@ class CRTMWidgetsClient:
             }
             for arr in current_arrivals if arr.get('codIssue')
         }
-
         return frozen_issues
 
-    def _mark_ghost_buses(self, stop_code: str, arrivals: list, actual_date_str: str) -> list:
-        """
-        Marca entradas fantasma SIN borrarlas.
-        Rule A: si coexisten real y teórica en misma línea+dirección, marca la teórica.
-        Rule B: marca congeladas. Rule C: marca stale (tiempo negativo).
-        """
+    def _mark_ghost_buses(self, stop_code, arrivals, actual_date_str):
         if not actual_date_str:
             return arrivals
-
         try:
             actual_date = datetime.fromisoformat(actual_date_str)
         except (ValueError, TypeError):
             return arrivals
 
-        # Rule B: detectar congelados
         frozen_issues = self._detect_frozen(stop_code, arrivals)
 
-        # Paso 1: calcular minutos y flags básicos
         for arr in arrivals:
             time_str = arr.get('time', '')
             try:
@@ -233,18 +250,17 @@ class CRTMWidgetsClient:
                 minutes_remaining = 999999
 
             cod_issue = arr.get('codIssue', '')
-            flag = self._extract_flag(cod_issue)
+            flag, expedition = self._parse_cod_issue(cod_issue)
             is_frozen = cod_issue in frozen_issues
             is_stale = minutes_remaining < -2
 
             arr['_minutes_remaining'] = minutes_remaining
             arr['_flag'] = flag
+            arr['_expedition'] = expedition
             arr['_is_frozen'] = is_frozen
             arr['_is_stale'] = is_stale
-            arr['_is_ghost'] = False  # se determina en el paso 2
+            arr['_is_ghost'] = False
 
-        # Paso 2: agrupar por línea+dirección (Rule A)
-        # FIX: 'codLine' es un campo aplanado del dict, no está dentro de 'line'
         groups = {}
         for arr in arrivals:
             key = (arr.get('codLine', ''), arr.get('direction', 0))
@@ -257,7 +273,6 @@ class CRTMWidgetsClient:
                     if arr['_flag'] == self._THEORETICAL_FLAG:
                         arr['_is_ghost'] = True
 
-        # Ordenar: reales -> estimados -> teóricas puras -> fantasmas
         def sort_key(a):
             if self._is_real_time(a['_flag']):
                 return (0, a.get('_minutes_remaining', 999999))
@@ -275,31 +290,20 @@ class CRTMWidgetsClient:
         stop_code, error = self.build_stop_code(mode_name, stop_number)
         if error:
             return None, error
-
         try:
             url = f"{self.BASE_URL}GetStopsTimes.php"
-            params = {
-                "codStop": stop_code,
-                "type": 1,
-                "orderBy": 2,
-                "stopTimesByIti": 3
-            }
+            params = {"codStop": stop_code, "type": 1, "orderBy": 2, "stopTimesByIti": 3}
             response = requests.get(url, params=params, headers=self.HEADERS, timeout=15)
-
             try:
                 data = response.json()
             except ValueError:
                 return None, f"❌ La API devolvió no-JSON. Código: {response.status_code}"
-
             if "error" in data:
                 return None, f"❌ Error CRTM: {data.get('message', data.get('error'))}"
-
             stop_times = data.get("stopTimes", {})
             if not stop_times:
                 return None, f"ℹ️ Sin datos de llegadas para {stop_code}"
-
             return self._normalize_response(stop_times, stop_code), None
-
         except requests.exceptions.ConnectionError:
             return None, "❌ Sin conexión a www.crtm.es"
         except Exception as e:
@@ -310,15 +314,12 @@ class CRTMWidgetsClient:
             url = f"{self.BASE_URL}GetStops.php"
             params = {"customSearch": query}
             response = requests.get(url, params=params, headers=self.HEADERS, timeout=15)
-
             try:
                 data = response.json()
             except ValueError:
                 return None, "❌ Respuesta no-JSON del CRTM"
-
             if "error" in data:
                 return None, f"❌ Error búsqueda: {data.get('message', data.get('error'))}"
-
             stops_raw = self._as_list(data.get("stops", {}).get("Stop"))
             results = []
             for s in stops_raw:
@@ -331,27 +332,22 @@ class CRTMWidgetsClient:
                     "mode": s.get("codMode", ""),
                     "coords": s.get("coordinates", {})
                 })
-
             return results, None
-
         except Exception as e:
             return None, f"❌ Error buscando paradas: {str(e)}"
 
     def _normalize_response(self, stop_times, stop_code):
-        """Convierte la respuesta CRTM al formato de la UI EMT, marcando fantasmas."""
         stop_info = stop_times.get("stop", {})
         times_raw = self._as_list(stop_times.get("times", {}).get("Time"))
         lines_status_raw = self._as_list(stop_times.get("linesStatus", {}).get("LineStatus"))
         actual_date_str = stop_times.get("actualDate", "")
 
-        # Mapear SAE status por línea
         sae_status = {}
         for ls in lines_status_raw:
             if isinstance(ls, dict):
                 line_code = ls.get("line", {}).get("codLine", "")
                 sae_status[line_code] = ls.get("SAEStatus", False)
 
-        # Construir lista de llegadas con campos aplanados
         arrive_list = []
         for t in times_raw:
             if not isinstance(t, dict):
@@ -360,7 +356,6 @@ class CRTMWidgetsClient:
             if not isinstance(line_info, dict):
                 line_info = {}
             cod_line = line_info.get("codLine", "")
-
             arrive_list.append({
                 "line": line_info.get("shortDescription", "?"),
                 "destination": t.get("destination", "Desconocido"),
@@ -374,36 +369,32 @@ class CRTMWidgetsClient:
                 "sae_active": sae_status.get(cod_line, False)
             })
 
-        # Aplicar marcado de buses fantasma (Rules A + B + C) - SIN BORRAR
         arrive_list = self._mark_ghost_buses(stop_code, arrive_list, actual_date_str)
 
-        # Formatear para UI
         ui_arrivals = []
         for arr in arrive_list:
             minutes = arr.get('_minutes_remaining', 999999)
             flag = arr.get('_flag', '-')
+            expedition = arr.get('_expedition', '')
             is_frozen = arr.get('_is_frozen', False)
             is_stale = arr.get('_is_stale', False)
             is_ghost = arr.get('_is_ghost', False)
 
             if is_stale:
-                icon = "⚠️"
-                label = "STALE"
+                icon, label = "⚠️", "STALE"
             elif is_frozen:
-                icon = "❄️"
-                label = "CONG"
+                icon, label = "❄️", "CONG"
             elif is_ghost:
-                icon = "👻"
-                label = "TEÓRICO"
+                icon, label = "👻", "TEÓRICO"
             elif self._is_real_time(flag):
-                icon = "🛰️"
-                label = "REAL"
+                icon, label = "🛰️", "REAL"
             elif self._is_estimated(flag):
-                icon = "📡"
-                label = "EST"
+                icon, label = "📡", "EST"
             else:
-                icon = "🕒"
-                label = "HOR"
+                icon, label = "🕒", "HOR"
+
+            if expedition:
+                label = f"{label} #{expedition}"
 
             ui_arrivals.append({
                 "line": arr["line"],
@@ -413,6 +404,7 @@ class CRTMWidgetsClient:
                 "codMode": arr["codMode"],
                 "realtime": arr["realtime"],
                 "flag": flag,
+                "expedition": expedition,
                 "icon": icon,
                 "label": label,
                 "minutes": minutes,
@@ -445,10 +437,242 @@ class CRTMWidgetsClient:
             return [value] if value else []
         return [value]
 
+    # ==========================================
+    # GTFS CACHE (descarga + SQLite)
+    # ==========================================
+    def _load_gtfs_meta(self):
+        if not os.path.exists(GTFS_CACHE_META):
+            return None
+        try:
+            with open(GTFS_CACHE_META, 'r', encoding='utf-8') as f:
+                return json.load(f)
+        except Exception:
+            return None
+
+    def _save_gtfs_meta(self, meta):
+        os.makedirs(GTFS_CACHE_DIR, exist_ok=True)
+        with open(GTFS_CACHE_META, 'w', encoding='utf-8') as f:
+            json.dump(meta, f, indent=2)
+
+    def is_gtfs_cache_valid(self):
+        meta = self._load_gtfs_meta()
+        if not meta or not os.path.exists(GTFS_CACHE_DB):
+            return False
+        try:
+            downloaded_at = datetime.fromisoformat(meta.get('downloaded_at', ''))
+        except (ValueError, TypeError):
+            return False
+        return (datetime.now() - downloaded_at).days < GTFS_CACHE_TTL_DAYS
+
+    def _zip_member_text(self, z, name):
+        if name not in z.namelist():
+            return None
+        return io.TextIOWrapper(z.open(name), encoding='utf-8-sig', newline='')
+
+    @staticmethod
+    def _clean_headsign(headsign):
+        """Limpia el trip_headsign del GTFS: quita prefijos de operador (sdf, lv,
+        vsvf...) y el número de línea que van delante del destino."""
+        if not headsign:
+            return ""
+        h = headsign.strip()
+        # Ejemplos: "627 MADRID (Moncloa)", "sdf 627 VILLANUEVA...", "lv 627 ...",
+        # "vsvf 628 LAS ROZAS...". Quitamos el prefijo de letras y el número.
+        h = re.sub(r'^(?:[a-z]{2,}\s+)?(?:\d+[A-Za-z]?\s+)?', '', h)
+        return h.strip()
+
+    def _build_db_from_zip(self, zip_path, progress_callback=None):
+        """Indexa stops/trips/stop_times del zip en SQLite para consultas rápidas."""
+        if progress_callback:
+            progress_callback("🗂️ Indexando GTFS en SQLite (puede tardar)...")
+
+        if os.path.exists(GTFS_CACHE_DB):
+            os.remove(GTFS_CACHE_DB)
+
+        conn = sqlite3.connect(GTFS_CACHE_DB)
+        cur = conn.cursor()
+        cur.execute("CREATE TABLE stops (stop_id TEXT PRIMARY KEY, stop_name TEXT)")
+        cur.execute(
+            "CREATE TABLE stop_times ("
+            "stop_id TEXT, route_id TEXT, arrival_time TEXT, "
+            "direction_id TEXT, headsign TEXT)"
+        )
+        cur.execute("CREATE INDEX idx_st ON stop_times (stop_id, route_id)")
+
+        with zipfile.ZipFile(zip_path, 'r') as z:
+            # stops.txt -> id -> nombre
+            f = self._zip_member_text(z, 'stops.txt')
+            if f is not None:
+                batch = []
+                for row in csv.DictReader(f):
+                    sid = (row.get('stop_id') or '').strip()
+                    nm = (row.get('stop_name') or '').strip()
+                    if sid:
+                        batch.append((sid, nm))
+                        if len(batch) >= 50000:
+                            cur.executemany("INSERT OR REPLACE INTO stops VALUES (?,?)", batch)
+                            batch = []
+                if batch:
+                    cur.executemany("INSERT OR REPLACE INTO stops VALUES (?,?)", batch)
+                f.close()
+
+            # trips.txt -> trip_id -> (route_id, direction_id, headsign)
+            trip_route = {}
+            f = self._zip_member_text(z, 'trips.txt')
+            if f is not None:
+                for row in csv.DictReader(f):
+                    trip_route[(row.get('trip_id') or '').strip()] = (
+                        (row.get('route_id') or '').strip(),
+                        (row.get('direction_id') or '').strip(),
+                        (row.get('trip_headsign') or '').strip()
+                    )
+                f.close()
+
+            # stop_times.txt -> filtramos por trip_id conocido
+            f = self._zip_member_text(z, 'stop_times.txt')
+            if f is not None:
+                batch = []
+                count = 0
+                for row in csv.DictReader(f):
+                    tid = (row.get('trip_id') or '').strip()
+                    info = trip_route.get(tid)
+                    if not info:
+                        continue
+                    route_id, direction_id, headsign = info
+                    sid = (row.get('stop_id') or '').strip()
+                    at = (row.get('arrival_time') or row.get('departure_time') or '').strip()
+                    if sid and at:
+                        batch.append((sid, route_id, at, direction_id, headsign))
+                        count += 1
+                        if len(batch) >= 50000:
+                            cur.executemany(
+                                "INSERT INTO stop_times VALUES (?,?,?,?,?)", batch
+                            )
+                            batch = []
+                            if progress_callback and count % 250000 == 0:
+                                progress_callback(f"🗂️ Indexados {count} registros...")
+                if batch:
+                    cur.executemany("INSERT INTO stop_times VALUES (?,?,?,?,?)", batch)
+                f.close()
+
+        conn.commit()
+        conn.close()
+        if progress_callback:
+            progress_callback("✅ GTFS indexado correctamente")
+
+    def download_gtfs(self, progress_callback=None):
+        """Descarga el GTFS de interurbanos CRTM (o usa zip manual) y lo indexa."""
+        if self.is_gtfs_cache_valid():
+            if progress_callback:
+                progress_callback("✅ Caché GTFS válida")
+            return True, None
+
+        os.makedirs(GTFS_CACHE_DIR, exist_ok=True)
+
+        # Fallback: ZIP colocado manualmente
+        if os.path.exists(GTFS_CACHE_ZIP) and zipfile.is_zipfile(GTFS_CACHE_ZIP):
+            try:
+                self._build_db_from_zip(GTFS_CACHE_ZIP, progress_callback)
+                self._save_gtfs_meta({'downloaded_at': datetime.now().isoformat(), 'source': 'manual'})
+                return True, None
+            except Exception as e:
+                return False, f"❌ Error indexando zip manual: {str(e)}"
+
+        # Descarga
+        if progress_callback:
+            progress_callback("⬇️ Descargando GTFS (~74 MB)...")
+        try:
+            response = requests.get(CRTM_GTFS_URL, timeout=120, stream=True)
+            if response.status_code != 200:
+                return False, f"❌ Error HTTP {response.status_code} al descargar GTFS. " \
+                              f"Si persiste, coloca el zip en '{GTFS_CACHE_ZIP}' manualmente."
+
+            total = int(response.headers.get('content-length', 0))
+            tmp_path = GTFS_CACHE_ZIP + ".tmp"
+            downloaded = 0
+            with open(tmp_path, 'wb') as fh:
+                for chunk in response.iter_content(chunk_size=65536):
+                    if chunk:
+                        fh.write(chunk)
+                        downloaded += len(chunk)
+                        if progress_callback and total:
+                            pct = int(100 * downloaded / total)
+                            if pct % 10 == 0:
+                                progress_callback(f"⬇️ Descargando GTFS... {pct}%")
+
+            if not zipfile.is_zipfile(tmp_path):
+                os.remove(tmp_path)
+                return False, "❌ El archivo descargado no es un ZIP válido"
+
+            os.replace(tmp_path, GTFS_CACHE_ZIP)
+            self._build_db_from_zip(GTFS_CACHE_ZIP, progress_callback)
+            self._save_gtfs_meta({
+                'downloaded_at': datetime.now().isoformat(),
+                'size_mb': round(os.path.getsize(GTFS_CACHE_ZIP) / (1024 * 1024), 2)
+            })
+            return True, None
+        except requests.exceptions.ConnectionError:
+            return False, "❌ Sin conexión para descargar GTFS"
+        except Exception as e:
+            return False, f"❌ Error descargando GTFS: {str(e)}"
+
+    def get_stop_schedule(self, cod_line, stop_id, stop_name=None, progress_callback=None):
+        """
+        Horarios teóricos (GTFS) para una línea y parada.
+        Devuelve lista: [{'time','direction','headsign'}, ...]
+        """
+        ok, error = self.download_gtfs(progress_callback)
+        if not ok:
+            return None, error
+
+        candidates = []
+        if stop_id:
+            candidates.append(stop_id)
+            if '_' in stop_id:
+                candidates.append(stop_id.split('_', 1)[1])
+            else:
+                candidates.append(stop_id)
+
+        conn = sqlite3.connect(GTFS_CACHE_DB)
+        cur = conn.cursor()
+
+        def rows_for(sid):
+            cur.execute(
+                "SELECT arrival_time, direction_id, headsign FROM stop_times "
+                "WHERE stop_id=? AND route_id=? ORDER BY arrival_time",
+                (sid, cod_line)
+            )
+            return cur.fetchall()
+
+        data = []
+        for sid in candidates:
+            data = rows_for(sid)
+            if data:
+                break
+
+        if not data and stop_name:
+            cur.execute("SELECT stop_id FROM stops WHERE stop_name=? LIMIT 1", (stop_name,))
+            row = cur.fetchone()
+            if row:
+                data = rows_for(row[0])
+
+        conn.close()
+
+        if not data:
+            return None, f"ℹ️ Sin horarios GTFS para línea {cod_line} en parada {stop_id}"
+
+        result = []
+        for at, direction_id, headsign in data:
+            result.append({
+                'time': at,
+                'direction': 'Ida' if str(direction_id) == '0' else 'Vuelta',
+                'headsign': self._clean_headsign(headsign)
+            })
+        return result, None
+
 
 class CRTMNewsClient:
-    """Gestiona extracción y clasificación de noticias e incidencias del CRTM."""
-
+    """Gestiona noticias (Mock data por ahora)."""
     OFFICIAL_LINKS = {
         "General": "https://www.crtm.es/tu-transporte-publico.aspx",
         "EMT": "https://www.emtmadrid.es/Home/El-autobus/Estado-de-la-red.aspx",
@@ -456,52 +680,13 @@ class CRTMNewsClient:
         "Cercanías": "https://www.renfe.com/es/es/cercanias/cercanias-madrid/estado-servicio.html"
     }
 
-    KEYWORDS = {
-        "EMT": ["emtmadrid", "autobús", "búho", "línea ", "parada"],
-        "Metro": ["metro", "andén", "vagón", "línea 1", "línea 2", "línea 3", "línea 4",
-                  "línea 5", "línea 6", "línea 7", "línea 8", "línea 9", "línea 10",
-                  "línea 11", "línea 12", "metrosur", "metro ligero"],
-        "Cercanías": ["cercanías", "renfe", "c-1", "c-2", "c-3", "c-4", "c-5", "c-7",
-                      "c-8", "c-9", "c-10", "atocha", "chamartín"],
-        "General": ["crtm", "abono", "tarifa", "transporte público", "consorcio"]
-    }
-
     def fetch_news(self, category="Todas"):
-        try:
-            mock_news = [
-                {
-                    "title": "Estado de la red de Metro en tiempo real",
-                    "date": "Hoy",
-                    "summary": "Consulta las incidencias, cortes y estado de todas las líneas de Metro de Madrid.",
-                    "category": "Metro",
-                    "url": self.OFFICIAL_LINKS["Metro"]
-                },
-                {
-                    "title": "Información de servicio EMT Madrid",
-                    "date": "Hoy",
-                    "summary": "Desvíos, averías y estado del tráfico para la red de autobuses municipal.",
-                    "category": "EMT",
-                    "url": self.OFFICIAL_LINKS["EMT"]
-                },
-                {
-                    "title": "Abono Transporte y tarifas 2026",
-                    "date": "2026-01-01",
-                    "summary": "Información oficial sobre precios, descuentos y abonos jóvenes del Consorcio.",
-                    "category": "General",
-                    "url": self.OFFICIAL_LINKS["General"]
-                },
-                {
-                    "title": "Avisos de servicio Cercanías Renfe",
-                    "date": "Hoy",
-                    "summary": "Retrasos, supresiones y mantenimiento en las líneas C-1 a C-10.",
-                    "category": "Cercanías",
-                    "url": self.OFFICIAL_LINKS["Cercanías"]
-                }
-            ]
-            if category != "Todas":
-                filtered = [n for n in mock_news if n["category"] == category]
-            else:
-                filtered = mock_news
-            return filtered, None
-        except Exception as e:
-            return None, f"❌ Error extrayendo noticias: {str(e)}"
+        mock_news = [
+            {"title": "Estado de la red de Metro", "date": "Hoy", "summary": "Consulta incidencias y estado.", "category": "Metro", "url": self.OFFICIAL_LINKS["Metro"]},
+            {"title": "Información EMT Madrid", "date": "Hoy", "summary": "Desvíos y estado del tráfico.", "category": "EMT", "url": self.OFFICIAL_LINKS["EMT"]},
+            {"title": "Abono Transporte 2026", "date": "2026-01-01", "summary": "Info sobre precios y descuentos.", "category": "General", "url": self.OFFICIAL_LINKS["General"]},
+            {"title": "Avisos Cercanías Renfe", "date": "Hoy", "summary": "Retrasos y mantenimiento.", "category": "Cercanías", "url": self.OFFICIAL_LINKS["Cercanías"]}
+        ]
+        if category != "Todas":
+            return [n for n in mock_news if n["category"] == category], None
+        return mock_news, None
