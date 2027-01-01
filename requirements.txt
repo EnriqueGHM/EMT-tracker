@@ -1,6 +1,4 @@
-requests
 customtkinter
-gtfs-realtime-bindings
-protobuf
-pytest
+requests
 tkintermapview
+pytest
